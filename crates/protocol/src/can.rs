@@ -1,15 +1,62 @@
+//! CAN wire format.
+//!
+//! 11-bit standard id: `[kind:1][msg_id:6][node:4]`
+//!
+//! | kind | payload     | node        |
+//! |------|-------------|-------------|
+//! | 0    | [`Command`] | destination |
+//! | 1    | [`Telemetry`] | source    |
+//!
+//! Lower id wins arbitration, so every command outranks every telemetry
+//! message; within a kind, lower `msg_id` (earlier enum variant) wins, then
+//! lower node id.
+//!
+//! `msg_id` is the postcard variant index of the payload enum, the frame data
+//! is the rest of the postcard encoding (at most 8 bytes).
+
 use embedded_can::{Frame, Id, StandardId};
 use postcard::experimental::max_size::MaxSize;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use strum::EnumCount;
+
+const NODE_BITS: u16 = 4;
+const MSG_BITS: u16 = 6;
+
+const NODE_MASK: u16 = (1 << NODE_BITS) - 1;
+const MSG_MASK: u16 = (1 << MSG_BITS) - 1;
+
+const MSG_SHIFT: u16 = NODE_BITS;
+const KIND_SHIFT: u16 = NODE_BITS + MSG_BITS;
+
+/// Max classic CAN payload.
+const DATA_LEN: usize = 8;
+
+// The whole id must fit in a standard (11-bit) id.
+const _: () = assert!(KIND_SHIFT + 1 == 11);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum Error {
     Remote,
     ExtendedId,
+    /// Frame carries more than 8 data bytes (CAN FD frame).
+    TooLong(usize),
     UnknownNode(u8),
-    UnknownMessage(u8),
-    Decode(u8),
+    UnknownMessage {
+        kind: Kind,
+        id: u8,
+    },
+    Decode {
+        kind: Kind,
+        id: u8,
+    },
+}
+
+/// Top bit of the CAN id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
+#[repr(u8)]
+pub enum Kind {
+    Command = 0,
+    Telemetry = 1,
 }
 
 #[derive(
@@ -20,10 +67,12 @@ pub enum Error {
     Eq,
     PartialOrd,
     Ord,
+    Serialize,
+    Deserialize,
     strum::FromRepr,
     strum::EnumCount,
-    defmt::Format,
     MaxSize,
+    defmt::Format,
 )]
 #[repr(u8)]
 /// Node ID (0..=15). Lower id is higher priority.
@@ -35,8 +84,7 @@ pub enum Node {
     Core,
 }
 
-// Id must be a single-byte varint (4 bits).
-const _: () = assert!(Node::COUNT <= 16);
+const _: () = assert!(Node::COUNT <= 1 << NODE_BITS);
 const _: () = assert!(Node::POSTCARD_MAX_SIZE <= 1);
 
 impl Node {
@@ -63,32 +111,140 @@ impl Node {
     strum::EnumCount,
     defmt::Format,
 )]
-/// Message ID (0..=127). Lower id is higher priority.
+/// Command ID (0..=63). Lower id is higher priority.
 ///
 /// When adding new variants remember that position is important:
 ///
 /// higher in the enum means higher priority.
-pub enum Message {
-    Status { uptime_ms: u32 },
+pub enum Command {}
+
+// Variant index must fit in `msg_id` (and so is a single-byte varint).
+const _: () = assert!(Command::COUNT <= 1 << MSG_BITS);
+// 1 id byte + 8 data bytes.
+const _: () = assert!(Command::POSTCARD_MAX_SIZE <= 1 + DATA_LEN);
+
+impl Command {
+    /// `msg_id` of this command on the wire, as carried back in [`Telemetry::Ack`].
+    pub fn id(&self) -> u8 {
+        msg_id(self)
+    }
 }
 
-// Id must be a single-byte varint (7 bits).
-const _: () = assert!(Message::COUNT <= 128);
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    MaxSize,
+    strum::EnumCount,
+    defmt::Format,
+)]
+/// Telemetry ID (0..=63). Lower id is higher priority.
+///
+/// When adding new variants remember that position is important:
+///
+/// higher in the enum means higher priority.
+pub enum Telemetry {
+    /// Reply to a [`Command`]. `cmd` is [`Command::id`].
+    Ack {
+        cmd: u8,
+        status: AckStatus,
+    },
+    Status {
+        uptime_ms: u32,
+    },
+}
+
+const _: () = assert!(Telemetry::COUNT <= 1 << MSG_BITS);
 // 1 id byte + 8 data bytes.
-const _: () = assert!(Message::POSTCARD_MAX_SIZE <= 9);
+const _: () = assert!(Telemetry::POSTCARD_MAX_SIZE <= 1 + DATA_LEN);
 
-impl Message {
-    pub fn to_frame<F: Frame>(&self, sender: Node) -> F {
-        let mut buf = [0u8; 9];
-        // Cannot fail: size bounded by POSTCARD_MAX_SIZE assert.
-        let out = postcard::to_slice(self, &mut buf).unwrap();
-        let (msg_id, data) = out.split_first().unwrap();
+impl Telemetry {
+    pub fn id(&self) -> u8 {
+        msg_id(self)
+    }
+}
 
-        let id = StandardId::new(((*msg_id as u16) << 4) | sender.to_id() as u16).unwrap();
-        F::new(id, data).unwrap()
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    MaxSize,
+    defmt::Format,
+)]
+pub enum AckStatus {
+    /// Command executed.
+    Ok,
+    /// Command understood but refused in the current state.
+    Rejected,
+    /// Command accepted but execution failed.
+    Failed,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    MaxSize,
+    defmt::Format,
+)]
+pub enum Packet {
+    Command { cmd: Command, to: Node },
+    Telemetry { msg: Telemetry, from: Node },
+}
+
+impl Packet {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Packet::Command { .. } => Kind::Command,
+            Packet::Telemetry { .. } => Kind::Telemetry,
+        }
     }
 
-    pub fn from_frame<F: Frame>(frame: &F) -> Result<(Node, Self), Error> {
+    /// Destination for commands, source for telemetry.
+    pub fn node(&self) -> Node {
+        match self {
+            Packet::Command { to, .. } => *to,
+            Packet::Telemetry { from, .. } => *from,
+        }
+    }
+
+    pub fn to_frame<F: Frame>(&self) -> F {
+        let mut buf = [0u8; 1 + DATA_LEN];
+        // Cannot fail: size bounded by POSTCARD_MAX_SIZE asserts.
+        let out = match self {
+            Packet::Command { cmd, .. } => postcard::to_slice(cmd, &mut buf),
+            Packet::Telemetry { msg, .. } => postcard::to_slice(msg, &mut buf),
+        }
+        .unwrap();
+        let (&msg_id, data) = out.split_first().unwrap();
+
+        let raw = (self.kind() as u16) << KIND_SHIFT
+            | (msg_id as u16) << MSG_SHIFT
+            | self.node().to_id() as u16;
+
+        // Cannot fail: raw < 2^11 and data.len() <= 8.
+        F::new(StandardId::new(raw).unwrap(), data).unwrap()
+    }
+
+    pub fn from_frame<F: Frame>(frame: &F) -> Result<Self, Error> {
         if frame.is_remote_frame() {
             return Err(Error::Remote);
         }
@@ -96,27 +252,48 @@ impl Message {
         let Id::Standard(id) = frame.id() else {
             return Err(Error::ExtendedId);
         };
-        let id = id.as_raw();
+        let raw = id.as_raw();
 
-        let node_id = (id & 0xF) as u8;
+        let node_id = (raw & NODE_MASK) as u8;
         let node = Node::from_id(node_id).ok_or(Error::UnknownNode(node_id))?;
 
-        let msg_id = (id >> 4) as u8;
-        if msg_id as usize >= Message::COUNT {
-            return Err(Error::UnknownMessage(msg_id));
-        }
-
+        let msg_id = ((raw >> MSG_SHIFT) & MSG_MASK) as u8;
         let data = frame.data();
-        let mut buf = [0u8; 9];
-        buf[0] = msg_id;
-        buf[1..=data.len()].copy_from_slice(data);
 
-        let (msg, rest) =
-            postcard::take_from_bytes(&buf[..=data.len()]).map_err(|_| Error::Decode(msg_id))?;
-        if !rest.is_empty() {
-            return Err(Error::Decode(msg_id));
+        if raw >> KIND_SHIFT == Kind::Command as u16 {
+            let cmd = decode(Kind::Command, Command::COUNT, msg_id, data)?;
+            Ok(Packet::Command { cmd, to: node })
+        } else {
+            let msg = decode(Kind::Telemetry, Telemetry::COUNT, msg_id, data)?;
+            Ok(Packet::Telemetry { msg, from: node })
         }
-
-        Ok((node, msg))
     }
+}
+
+/// Postcard variant index, i.e. the first encoded byte.
+fn msg_id<T: Serialize>(value: &T) -> u8 {
+    let mut buf = [0u8; 1 + DATA_LEN];
+    // Cannot fail: callers' POSTCARD_MAX_SIZE is asserted <= buf.len().
+    postcard::to_slice(value, &mut buf).unwrap()[0]
+}
+
+fn decode<T: DeserializeOwned>(kind: Kind, count: usize, id: u8, data: &[u8]) -> Result<T, Error> {
+    if id as usize >= count {
+        return Err(Error::UnknownMessage { kind, id });
+    }
+    if data.len() > DATA_LEN {
+        return Err(Error::TooLong(data.len()));
+    }
+
+    let mut buf = [0u8; 1 + DATA_LEN];
+    buf[0] = id;
+    buf[1..=data.len()].copy_from_slice(data);
+
+    let (value, rest) =
+        postcard::take_from_bytes(&buf[..=data.len()]).map_err(|_| Error::Decode { kind, id })?;
+    if !rest.is_empty() {
+        return Err(Error::Decode { kind, id });
+    }
+
+    Ok(value)
 }
