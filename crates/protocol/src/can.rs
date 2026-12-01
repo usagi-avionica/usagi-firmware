@@ -1,5 +1,7 @@
 use embedded_can::{Frame, Id, StandardId};
+use postcard::experimental::max_size::MaxSize;
 use serde::{Deserialize, Serialize};
+use strum::EnumCount;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum Error {
@@ -7,11 +9,7 @@ pub enum Error {
     ExtendedId,
     UnknownNode(u8),
     UnknownMessage(u8),
-    BadLength {
-        message: u8,
-        expected: usize,
-        got: usize,
-    },
+    Decode(u8),
 }
 
 #[derive(
@@ -23,15 +21,23 @@ pub enum Error {
     PartialOrd,
     Ord,
     strum::FromRepr,
-    Serialize,
-    Deserialize,
+    strum::EnumCount,
     defmt::Format,
+    MaxSize,
 )]
 #[repr(u8)]
-/// Node ID (0..=15). Lower is higher priority.
+/// Node ID (0..=15). Lower id is higher priority.
+///
+/// When adding new variants remember that position is important:
+///
+/// higher in the enum means higher priority.
 pub enum Node {
-    Core = 0,
+    Core,
 }
+
+// Id must be a single-byte varint (4 bits).
+const _: () = assert!(Node::COUNT <= 16);
+const _: () = assert!(Node::POSTCARD_MAX_SIZE <= 1);
 
 impl Node {
     pub fn to_id(&self) -> u8 {
@@ -51,37 +57,35 @@ impl Node {
     Eq,
     PartialOrd,
     Ord,
-    strum::EnumDiscriminants,
-    strum::FromRepr,
     Serialize,
     Deserialize,
+    MaxSize,
+    strum::EnumCount,
     defmt::Format,
 )]
-#[strum_discriminants(name(MessageId), derive(strum::FromRepr))]
-#[repr(u8)]
-/// Message ID (0..=127). Lower is higher priority.
-/// Maximum 8 bytes per message.
+/// Message ID (0..=127). Lower id is higher priority.
+///
+/// When adding new variants remember that position is important:
+///
+/// higher in the enum means higher priority.
 pub enum Message {
-    Status { uptime_ms: u32 } = 0,
+    Status { uptime_ms: u32 },
 }
 
+// Id must be a single-byte varint (7 bits).
+const _: () = assert!(Message::COUNT <= 128);
+// 1 id byte + 8 data bytes.
+const _: () = assert!(Message::POSTCARD_MAX_SIZE <= 9);
+
 impl Message {
-    pub fn to_id(&self) -> u8 {
-        MessageId::from(*self) as u8
-    }
-
     pub fn to_frame<F: Frame>(&self, sender: Node) -> F {
-        let mut buf = [0u8; 8];
+        let mut buf = [0u8; 9];
+        // Cannot fail: size bounded by POSTCARD_MAX_SIZE assert.
+        let out = postcard::to_slice(self, &mut buf).unwrap();
+        let (msg_id, data) = out.split_first().unwrap();
 
-        let len = match self {
-            Self::Status { uptime_ms } => {
-                buf[..4].copy_from_slice(&uptime_ms.to_le_bytes());
-                4
-            }
-        };
-
-        let id = StandardId::new(((self.to_id() as u16) << 4) | sender.to_id() as u16).unwrap();
-        F::new(id, &buf[..len]).unwrap()
+        let id = StandardId::new(((*msg_id as u16) << 4) | sender.to_id() as u16).unwrap();
+        F::new(id, data).unwrap()
     }
 
     pub fn from_frame<F: Frame>(frame: &F) -> Result<(Node, Self), Error> {
@@ -92,29 +96,27 @@ impl Message {
         let Id::Standard(id) = frame.id() else {
             return Err(Error::ExtendedId);
         };
+        let id = id.as_raw();
 
-        let node = (id.as_raw() & 0xF) as u8;
-        let node = Node::from_id(node).ok_or(Error::UnknownNode(node))?;
+        let node_id = (id & 0xF) as u8;
+        let node = Node::from_id(node_id).ok_or(Error::UnknownNode(node_id))?;
 
-        let msg = (id.as_raw() >> 4) as u8;
-        let mut msg = Message::from_repr(msg).ok_or(Error::UnknownMessage(msg))?;
+        let msg_id = (id >> 4) as u8;
+        if msg_id as usize >= Message::COUNT {
+            return Err(Error::UnknownMessage(msg_id));
+        }
 
-        match &mut msg {
-            Self::Status { uptime_ms } => *uptime_ms = u32::from_le_bytes(payload(frame)?),
+        let data = frame.data();
+        let mut buf = [0u8; 9];
+        buf[0] = msg_id;
+        buf[1..=data.len()].copy_from_slice(data);
+
+        let (msg, rest) =
+            postcard::take_from_bytes(&buf[..=data.len()]).map_err(|_| Error::Decode(msg_id))?;
+        if !rest.is_empty() {
+            return Err(Error::Decode(msg_id));
         }
 
         Ok((node, msg))
     }
-}
-
-fn payload<F: Frame, const N: usize>(frame: &F) -> Result<[u8; N], Error> {
-    let data = frame.data();
-    data.try_into().map_err(|_| Error::BadLength {
-        message: match frame.id() {
-            Id::Standard(id) => (id.as_raw() >> 4) as u8,
-            Id::Extended(_) => 0,
-        },
-        expected: N,
-        got: data.len(),
-    })
 }
