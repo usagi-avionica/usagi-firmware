@@ -28,3 +28,4 @@ embedded-storage-async = "0.4.2"
 heapless = "0.9.4"
 panic-probe = { version = "1.0.0", features = ["print-defmt"] }
 static_cell = "2.1.1"
+protocol = { path = "../../crates/protocol", package = "usagi-protocol" }

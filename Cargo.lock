@@ -1331,6 +1331,7 @@ dependencies = [
  "heapless 0.9.4",
  "panic-probe",
  "static_cell",
+ "usagi-protocol",
 ]
 
 [[package]]
