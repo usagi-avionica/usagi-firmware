@@ -11,29 +11,23 @@ use embassy_stm32::{
 };
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex,
-    channel::{Channel, TrySendError},
-    pubsub::{self, PubSubChannel},
+    channel::{Channel, TryReceiveError, TrySendError},
 };
 use embassy_time::Instant;
 
 const QUEUE_LEN: usize = 16;
 const MAX_INSTANCES: usize = 1;
-const MAX_SUBSCRIBERS: usize = 4;
-
-pub type Subscriber =
-    pubsub::Subscriber<'static, CriticalSectionRawMutex, Envelope, QUEUE_LEN, MAX_SUBSCRIBERS, 0>;
-pub use pubsub::Error as SubscribeError;
 
 pub struct State {
     tx: Channel<CriticalSectionRawMutex, Frame, QUEUE_LEN>,
-    ch: PubSubChannel<CriticalSectionRawMutex, Envelope, QUEUE_LEN, MAX_SUBSCRIBERS, 0>,
+    rx: Channel<CriticalSectionRawMutex, Envelope, QUEUE_LEN>,
 }
 
 impl State {
     pub const fn new() -> Self {
         Self {
             tx: Channel::new(),
-            ch: PubSubChannel::new(),
+            rx: Channel::new(),
         }
     }
 }
@@ -58,7 +52,7 @@ where
 #[derive(Debug, Clone, Copy)]
 pub struct Can {
     tx: &'static Channel<CriticalSectionRawMutex, Frame, QUEUE_LEN>,
-    ch: &'static PubSubChannel<CriticalSectionRawMutex, Envelope, QUEUE_LEN, MAX_SUBSCRIBERS, 0>,
+    rx: &'static Channel<CriticalSectionRawMutex, Envelope, QUEUE_LEN>,
 }
 
 impl Can {
@@ -99,18 +93,18 @@ impl Can {
         // In loopback the controller already hands our own frames back to RX.
         let echo = !loopback;
 
-        match tx_task(tx, &state.tx, &state.ch, echo) {
+        match tx_task(tx, &state.tx, &state.rx, echo) {
             Ok(token) => spawner.spawn(token),
             Err(e) => error!("can tx task: {}", e),
         };
-        match rx_task(rx, &state.ch) {
+        match rx_task(rx, &state.rx) {
             Ok(token) => spawner.spawn(token),
             Err(e) => error!("can rx task: {}", e),
         };
 
         Self {
             tx: &state.tx,
-            ch: &state.ch,
+            rx: &state.rx,
         }
     }
 }
@@ -118,12 +112,15 @@ impl Can {
 #[task(pool_size = MAX_INSTANCES)]
 async fn rx_task(
     mut rx: CanRx<'static>,
-    ch: &'static PubSubChannel<CriticalSectionRawMutex, Envelope, QUEUE_LEN, MAX_SUBSCRIBERS, 0>,
+    dst: &'static Channel<CriticalSectionRawMutex, Envelope, QUEUE_LEN>,
 ) {
-    let ch = ch.immediate_publisher();
     loop {
         match rx.read().await {
-            Ok(env) => ch.publish_immediate(env),
+            Ok(env) => {
+                if dst.try_send(env).is_err() {
+                    warn!("can rx queue full, dropping frame");
+                }
+            }
             Err(e) => warn!("can rx bus error: {}", e),
         }
     }
@@ -133,27 +130,36 @@ async fn rx_task(
 async fn tx_task(
     mut tx: CanTx<'static>,
     src: &'static Channel<CriticalSectionRawMutex, Frame, QUEUE_LEN>,
-    ch: &'static PubSubChannel<CriticalSectionRawMutex, Envelope, QUEUE_LEN, MAX_SUBSCRIBERS, 0>,
+    dst: &'static Channel<CriticalSectionRawMutex, Envelope, QUEUE_LEN>,
     echo: bool,
 ) {
-    let ch = ch.immediate_publisher();
     loop {
         let frame = src.receive().await;
         if let Some(dropped) = tx.write(&frame).await {
             warn!("can tx dropped lower priority frame: {}", dropped);
         }
         if echo {
-            ch.publish_immediate(Envelope {
+            let env = Envelope {
                 ts: Instant::now(),
                 frame,
-            });
+            };
+            if dst.try_send(env).is_err() {
+                warn!("can rx queue full, dropping echo");
+            }
         }
     }
 }
 
 impl Can {
-    pub fn subscribe(&self) -> Result<Subscriber, SubscribeError> {
-        self.ch.subscriber()
+    pub async fn read(&self) -> Envelope {
+        self.rx.receive().await
+    }
+
+    pub fn try_read(&self) -> Option<Envelope> {
+        match self.rx.try_receive() {
+            Ok(env) => Some(env),
+            Err(TryReceiveError::Empty) => None,
+        }
     }
 
     pub async fn write(&self, frame: Frame) {
