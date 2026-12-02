@@ -11,9 +11,10 @@
 //! message; within a kind, lower `msg_id` (earlier enum variant) wins, then
 //! lower node id.
 //!
-//! `msg_id` is the postcard variant index of the payload enum, the frame data
-//! is the rest of the postcard encoding (at most 8 bytes).
+//! `msg_id` is the variant index of the payload enum, the frame data
+//! is the rest of the encoding (at most 8 bytes).
 
+use crate::fixint::{FixI16, FixU32};
 use embedded_can::{Frame, Id, StandardId};
 use postcard::experimental::max_size::MaxSize;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -135,9 +136,7 @@ impl Command {
     Clone,
     Copy,
     PartialEq,
-    Eq,
     PartialOrd,
-    Ord,
     Serialize,
     Deserialize,
     MaxSize,
@@ -156,8 +155,32 @@ pub enum Telemetry {
         status: AckStatus,
     },
     Status {
-        uptime_ms: u32,
+        uptime_ms: FixU32,
     },
+    HighGAccel {
+        x: FixI16,
+        y: FixI16,
+        z: FixI16,
+    },
+    /// 1mg / LSB
+    Accel {
+        x: FixI16,
+        y: FixI16,
+        z: FixI16,
+    },
+    /// 1 mrad/s / LSB
+    Gyro {
+        x: FixI16,
+        y: FixI16,
+        z: FixI16,
+    },
+    /// 0.1uT / LSB
+    Mag {
+        x: FixI16,
+        y: FixI16,
+        z: FixI16,
+    },
+    Pres(f32),
 }
 
 const _: () = assert!(Telemetry::COUNT <= 1 << MSG_BITS);
@@ -193,17 +216,7 @@ pub enum AckStatus {
 }
 
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    MaxSize,
-    defmt::Format,
+    Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, MaxSize, defmt::Format,
 )]
 pub enum Packet {
     Command { cmd: Command, to: Node },
