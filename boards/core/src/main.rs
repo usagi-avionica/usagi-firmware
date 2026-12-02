@@ -3,7 +3,7 @@
 
 mod bsp;
 
-use bsp::{Bsp, can::Can, uart::Uart, usb::Usb};
+use bsp::{Bsp, can::Can};
 use defmt::{debug, warn};
 use defmt_rtt as _;
 use embassy_executor::{Spawner, main, task};
@@ -43,7 +43,7 @@ async fn status(can: Can) {
     loop {
         let packet = Packet::Telemetry {
             msg: Telemetry::Status {
-                uptime_ms: Instant::now().as_millis() as u32,
+                uptime_ms: (Instant::now().as_millis() as u32).into(),
             },
             from: Node::Core,
         };
