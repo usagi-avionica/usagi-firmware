@@ -4,11 +4,17 @@ use serde::{Deserialize, Serialize};
 macro_rules! fixint_newtype {
     ($($name:ident($int:ty)),* $(,)?) => {$(
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord,
-                 Serialize, Deserialize, defmt::Format)]
+                 Serialize, Deserialize)]
         pub struct $name(#[serde(with = "postcard::fixint::le")] pub $int);
 
         impl MaxSize for $name {
             const POSTCARD_MAX_SIZE: usize = core::mem::size_of::<$int>();
+        }
+
+        impl defmt::Format for $name {
+            fn format(&self, f: defmt::Formatter) {
+                self.0.format(f)
+            }
         }
 
         impl From<$int> for $name {

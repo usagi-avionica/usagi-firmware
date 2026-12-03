@@ -215,6 +215,10 @@ pub enum AckStatus {
     Failed,
 }
 
+/// Worst-case size of [`Packet::to_cobs`] output: postcard size, COBS
+/// overhead (1 byte per 254) and the `0x00` terminator.
+pub const COBS_MAX_SIZE: usize = Packet::POSTCARD_MAX_SIZE + Packet::POSTCARD_MAX_SIZE / 254 + 2;
+
 #[derive(
     Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, MaxSize, defmt::Format,
 )]
@@ -255,6 +259,17 @@ impl Packet {
 
         // Cannot fail: raw < 2^11 and data.len() <= 8.
         F::new(StandardId::new(raw).unwrap(), data).unwrap()
+    }
+
+    /// Encode as a COBS frame (0x00 terminated)
+    pub fn to_cobs<'a>(&self, buf: &'a mut [u8; COBS_MAX_SIZE]) -> &'a [u8] {
+        // Cannot fail: buf is sized for the worst case.
+        postcard::to_slice_cobs(self, buf).unwrap()
+    }
+
+    /// Decode one COBS frame (with or without its trailing 0x00) in place.
+    pub fn from_cobs(frame: &mut [u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes_cobs(frame)
     }
 
     pub fn from_frame<F: Frame>(frame: &F) -> Result<Self, Error> {

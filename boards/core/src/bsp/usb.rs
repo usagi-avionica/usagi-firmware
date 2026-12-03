@@ -20,6 +20,8 @@ use embassy_usb::{
 use embedded_io_async::{ErrorType, Read, Write};
 use static_cell::StaticCell;
 
+pub use embassy_sync::pipe::{TryReadError, TryWriteError};
+
 const BUF_LEN: usize = 256;
 const USB_MAX_PACKET_SIZE: u16 = 64;
 
@@ -237,6 +239,37 @@ async fn rx_task(
             }
         }
         trace!("usb rx task disconnected");
+    }
+}
+
+impl Usb {
+    pub fn try_write(&mut self, buf: &[u8]) -> Result<(), TryWriteError> {
+        if buf.is_empty() || !CONNECTED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        if self.tx.free_capacity() < buf.len() {
+            return Err(TryWriteError::Full);
+        }
+
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let n = self.tx.try_write(rest)?;
+            rest = &rest[n..];
+        }
+        Ok(())
+    }
+
+    pub fn try_read(&mut self, buf: &mut [u8]) -> Result<usize, TryReadError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut n = self.rx.try_read(buf)?;
+
+        if n < buf.len() {
+            n += self.rx.try_read(&mut buf[n..]).unwrap_or(0);
+        }
+        Ok(n)
     }
 }
 

@@ -3,28 +3,30 @@
 
 mod bsp;
 
-use bsp::{Bsp, can::Can};
+use bsp::{Bsp, can::Can, usb::Usb};
 use defmt::{debug, warn};
 use defmt_rtt as _;
 use embassy_executor::{Spawner, main, task};
 use embassy_time::{Instant, Timer};
 use panic_probe as _;
-use protocol::can::{Node, Packet, Telemetry};
+use protocol::can::{COBS_MAX_SIZE, Node, Packet, Telemetry};
 
 #[main]
 async fn main(spawner: Spawner) {
     let bsp = Bsp::init(spawner).await;
 
-    spawner.spawn(can_rx(bsp.can).unwrap());
+    spawner.spawn(bus_rx(bsp.can, bsp.usb).unwrap());
     spawner.spawn(status(bsp.can).unwrap());
 }
 
 #[task]
-async fn can_rx(can: Can) {
+async fn bus_rx(can: Can, mut usb: Usb) {
+    let mut buf = [0u8; COBS_MAX_SIZE];
+
     loop {
         let envelope = can.read().await;
 
-        let (frame, timestamp) = envelope.parts();
+        let (frame, _timestamp) = envelope.parts();
 
         let packet = match Packet::from_frame(&frame) {
             Ok(packet) => packet,
@@ -34,6 +36,11 @@ async fn can_rx(can: Can) {
             }
         };
         debug!("can: received {}", packet);
+
+        // Relay the received packet over to USB.
+        if usb.try_write(packet.to_cobs(&mut buf)).is_err() {
+            debug!("usb: tx buffer full, dropping {}", packet);
+        }
     }
 }
 
