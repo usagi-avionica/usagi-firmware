@@ -6,6 +6,6 @@ edition = "2024"
 [dependencies]
 defmt = { version = "1.2.0" }
 embedded-can = "0.4.1"
-postcard = { version = "1.2.0", features = ["experimental-derive"] }
+postcard = { version = "1.2.0", features = ["experimental-derive", "use-defmt"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 strum = { version = "0.28.0", default-features = false, features = ["derive"] }

@@ -20,7 +20,27 @@ macro_rules! fixint_newtype {
         impl From<$int> for $name {
             fn from(v: $int) -> Self { Self(v) }
         }
+
+        impl core::ops::Deref for $name {
+            type Target = $int;
+
+            fn deref(&self) -> &Self::Target {
+                        &self.0
+            }
+        }
+
+        impl core::ops::DerefMut for $name {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
     )*};
 }
 
-fixint_newtype!(FixI16(i16), FixU16(u16), FixI32(i32), FixU32(u32));
+fixint_newtype!(
+    FixI16(i16),
+    FixU16(u16),
+    FixI32(i32),
+    FixU32(u32),
+    FixU64(u64)
+);

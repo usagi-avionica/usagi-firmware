@@ -884,6 +884,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
 dependencies = [
  "cobs",
+ "defmt 1.2.0",
  "heapless 0.7.17",
  "postcard-derive",
  "serde",

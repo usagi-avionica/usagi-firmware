@@ -137,8 +137,14 @@ fn from_unix_us(unix_us: u64) -> Result<DateTime, rtc::DateTimeError> {
         _ => DayOfWeek::Wednesday,
     };
 
+    // The RTC stores the year as two BCD digits on top of 2000: embassy
+    // underflows below that and writes garbage past 2099.
+    if !(2000..=2099).contains(&y) {
+        return Err(rtc::DateTimeError::InvalidYear);
+    }
+
     DateTime::from(
-        u16::try_from(y).map_err(|_| rtc::DateTimeError::InvalidYear)?,
+        y as u16,
         m as u8,
         d as u8,
         dow,

@@ -72,6 +72,7 @@ pub struct Config {
     pub serial_number: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Usb {
     tx: &'static Pipe<CriticalSectionRawMutex, BUF_LEN>,
     rx: &'static Pipe<CriticalSectionRawMutex, BUF_LEN>,
