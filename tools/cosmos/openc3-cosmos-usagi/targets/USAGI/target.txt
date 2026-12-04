@@ -1,0 +1,7 @@
+LANGUAGE python
+
+# Packet identification bytes, not useful in graphs or data extracts.
+IGNORE_ITEM KIND
+IGNORE_ITEM MSG_ID
+IGNORE_PARAMETER KIND
+IGNORE_PARAMETER MSG_ID

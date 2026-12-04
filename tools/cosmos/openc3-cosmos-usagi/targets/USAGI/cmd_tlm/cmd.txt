@@ -1,0 +1,31 @@
+# Requests the ground station sends to the core board over USB.
+#
+# Each frame is a postcard-encoded `protocol::packet::Packet::Request`
+# (crates/protocol/src/packet.rs); the interface adds the COBS framing:
+#
+#   [KIND: 0 = Packet::Request][MSG_ID: Service index][fields...][FROM][TO]
+#
+# MSG_ID is the position of the service in the `services!` list, so these
+# definitions must follow any reordering or insertion there. FROM is always
+# GROUND: the core refuses anything else from USB. TO is the node that carries
+# the request out; the core puts every request on the CAN bus. That node
+# answers with a *_RESPONSE packet for the same service, or with ERROR.
+
+COMMAND USAGI SET_TIME LITTLE_ENDIAN "Set the global time on the core RTC"
+  APPEND_ID_PARAMETER KIND   8 UINT 0 0 0 "Packet::Request"
+  APPEND_ID_PARAMETER MSG_ID 8 UINT 0 0 0 "Service::SetTime"
+  # 2000-01-01T00:00:00Z to 2099-12-31T23:59:59.999999Z, the RTC's range.
+  APPEND_PARAMETER UNIX_US 64 UINT 946684800000000 4102444799999999 946684800000000 "Time since the Unix epoch (UTC)"
+    UNITS microseconds us
+  APPEND_PARAMETER FROM 8 UINT 1 1 1 "Requesting node"
+    STATE GROUND 1
+  APPEND_PARAMETER TO 8 UINT 0 0 0 "Destination node"
+    STATE CORE 0
+
+COMMAND USAGI GET_TIME LITTLE_ENDIAN "Read the global time from the core RTC"
+  APPEND_ID_PARAMETER KIND   8 UINT 0 0 0 "Packet::Request"
+  APPEND_ID_PARAMETER MSG_ID 8 UINT 1 1 1 "Service::GetTime"
+  APPEND_PARAMETER FROM 8 UINT 1 1 1 "Requesting node"
+    STATE GROUND 1
+  APPEND_PARAMETER TO 8 UINT 0 0 0 "Destination node"
+    STATE CORE 0

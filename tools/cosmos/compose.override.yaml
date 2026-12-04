@@ -1,0 +1,9 @@
+# Project overrides on top of compose.yaml (merged by openc3.sh).
+# No secrets here: those go in .env.local. See compose.override.example.yaml
+# for the available options.
+
+services:
+  openc3-cosmos-init:
+    environment:
+      # Only the Usagi plugin is wanted, not the COSMOS demo targets.
+      - OPENC3_DEMO=false

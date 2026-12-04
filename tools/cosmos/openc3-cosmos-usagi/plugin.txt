@@ -1,0 +1,17 @@
+# LANGUAGE python
+
+VARIABLE usagi_target_name USAGI
+# Where serial-bridge.sh exposes the board's USB serial port.
+VARIABLE bridge_host host.docker.internal
+VARIABLE bridge_port 8081
+
+TARGET USAGI <%= usagi_target_name %>
+  # Decom tlm and cmd data in the time-series database is kept forever by default.
+  # Uncomment to enforce a 30 day retention time. See https://docs.openc3.com/docs/configuration/plugins
+  # CMD_DECOM_RETAIN_TIME 30d
+  # TLM_DECOM_RETAIN_TIME 30d
+
+# The core board relays every CAN packet over USB CDC as a COBS-framed
+# postcard `protocol::packet::Packet` (see crates/protocol/src/packet.rs).
+INTERFACE <%= usagi_target_name %>_INT openc3/interfaces/tcpip_client_interface.py <%= bridge_host %> <%= bridge_port %> <%= bridge_port %> 10.0 None COBS
+  MAP_TARGET <%= usagi_target_name %>

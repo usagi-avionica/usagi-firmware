@@ -1,0 +1,11 @@
+# Secret overrides of .env, never committed.
+.env.local
+.env.*.local
+
+# COSMOS (local mode) writes copies of installed plugins here; the source of
+# truth is openc3-cosmos-usagi/. Edits made in the web UI (screens,
+# procedures) land in targets_modified/ and stay visible so they can be copied
+# back into the plugin.
+plugins/DEFAULT/*
+!plugins/DEFAULT/README.md
+!plugins/DEFAULT/targets_modified/
