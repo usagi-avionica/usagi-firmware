@@ -70,8 +70,16 @@ impl Rtc {
         Ok(())
     }
 
-    pub fn set_unix_us(&self, unix_us: u64) -> Result<(), RtcError> {
-        self.set_datetime(from_unix_us(unix_us).map_err(RtcError::InvalidDateTime)?)
+    /// Set the time: it was `unix_us` at `at`.
+    ///
+    /// The clock takes it to the µs. Reading it back from the RTC, which
+    /// keeps it across resets, would truncate it to the RTC's 1/256 s.
+    pub fn set_unix_us_at(&self, unix_us: u64, at: Instant) -> Result<(), RtcError> {
+        let now_us = unix_us + Instant::now().saturating_duration_since(at).as_micros();
+        let dt = from_unix_us(now_us).map_err(RtcError::InvalidDateTime)?;
+        self.inner.lock(|i| i.borrow_mut().rtc.set_datetime(dt))?;
+        ANCHOR.lock(|a| a.set(Some(Anchor { unix_us, at })));
+        Ok(())
     }
 }
 

@@ -2,7 +2,8 @@ use embassy_stm32::{
     Config, Peripherals, init,
     rcc::{
         AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv,
-        PllRDiv, PllSource, Sysclk, mux::Clk48sel,
+        PllRDiv, PllSource, Sysclk,
+        mux::{Clk48sel, Fdcansel},
     },
     time::Hertz,
 };
@@ -20,9 +21,9 @@ pub fn config_clocks() -> Peripherals {
     config.rcc.pll = Some(Pll {
         source: PllSource::HSE,
         prediv: PllPreDiv::DIV6,
-        mul: PllMul::MUL85,
+        mul: PllMul::MUL80,
         divp: Some(PllPDiv::DIV2),
-        divq: Some(PllQDiv::DIV6),
+        divq: Some(PllQDiv::DIV4),
         divr: Some(PllRDiv::DIV2),
     });
 
@@ -31,6 +32,7 @@ pub fn config_clocks() -> Peripherals {
     config.rcc.apb2_pre = APBPrescaler::DIV1;
     config.rcc.sys = Sysclk::PLL1_R;
     config.rcc.mux.clk48sel = Clk48sel::HSI48;
+    config.rcc.mux.fdcansel = Fdcansel::PLL1_Q;
 
     init(config)
 }

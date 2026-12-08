@@ -189,7 +189,8 @@ impl Bsp {
             can_tx: p.PB6,
             can_rx: p.PB5,
             irq: Irq,
-            bitrate: 1_000_000,
+            nominal_bitrate: 1_000_000,
+            data_bitrate: 5_000_000,
             loopback: true,
             silent: false,
         };

@@ -29,9 +29,13 @@
 //! | 2    | [`ErrorCode`]  | [`Service`] index of the request |
 //!
 //! For messages, requests and responses, `msg` is the variant index of the
-//! payload enum and the frame data is the rest of its encoding (at most 8
+//! payload enum and the frame data is the rest of its encoding (at most 64
 //! bytes). A request and its response share `msg`: both enums are generated
 //! from the one [`services!`] list, so their variants line up.
+//!
+//! A CAN FD frame carries 0 to 8, 12, 16, 20, 24, 32, 48 or 64 bytes. Data
+//! between those lengths is padded with [`PAD`] up to the next one, so every
+//! payload of at most 8 bytes also fits a classic CAN frame unchanged.
 //!
 //! Arbitration compares the first 11 bits. The top bit is 0 for every
 //! extended id and 1 for every standard one, so every service frame outranks
@@ -39,7 +43,7 @@
 //! services request before response before error, then lower node ids.
 //! Every id includes its sender, so two nodes never send the same id.
 
-use crate::fixint::{FixI16, FixU32, FixU64};
+use crate::fixint::FixU64;
 use embedded_can::{ExtendedId, Frame, Id, StandardId};
 use postcard::experimental::max_size::MaxSize;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -67,8 +71,12 @@ const EXT_KIND_SHIFT: u32 = EXT_DST_SHIFT + NODE_BITS;
 const EXT_MSG_SHIFT: u32 = EXT_KIND_SHIFT + KIND_BITS;
 const EXT_TOP_SHIFT: u32 = EXT_MSG_SHIFT + MSG_BITS;
 
-/// Max classic CAN payload.
-const DATA_LEN: usize = 8;
+/// Max CAN FD payload.
+const DATA_LEN: usize = 64;
+
+/// Fills a frame after its data up to the next length an FD frame can carry.
+/// 0xCC, as in ISO 15765-2, needs no stuff bits.
+const PAD: u8 = 0xCC;
 
 /// Worst-case size of [`Packet::to_cobs`] output: postcard size, COBS
 /// overhead (1 byte per 254) and the `0x00` terminator.
@@ -91,7 +99,7 @@ const _: () = assert!(ErrorCode::POSTCARD_MAX_SIZE <= DATA_LEN);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum FrameError {
     Remote,
-    /// Frame carries more than 8 data bytes (CAN FD frame).
+    /// Frame carries more than 64 data bytes.
     TooLong(usize),
     /// Id outside this layout: a standard id with top bit 0, an extended id
     /// with top bit 1, kind 3, or reserved bits set.
@@ -143,7 +151,7 @@ pub enum Kind {
 pub enum Node {
     Core,
     /// The ground station. It is not on the bus: a gateway (the core's USB
-    /// link, later the radio) sends its requests and relays responses to it.
+    /// link or the radio) sends its requests and relays responses to it.
     Ground,
 }
 
@@ -166,35 +174,69 @@ impl Node {
 /// When adding new variants remember that position is important:
 ///
 /// higher in the enum means higher priority.
+///
+/// A sensor message's `ts` is the Unix time of the sample on the node's
+/// clock, which the core's heartbeat sets (see [`crate::time`]); 0 while the
+/// node has no time yet.
 pub enum Message {
     Fault {},
+    /// Sent by every node once a second.
+    ///
+    /// The core's carries the system's time, which every other node takes
+    /// (see [`crate::time`]). Every other node's carries its own time back, so
+    /// the core can check that it follows.
     Heartbeat {
-        uptime_ms: FixU32,
+        /// Uptime (μs).
+        uptime: FixU64,
+        /// Unix time (μs, UTC) at `uptime`; `None` while the node has no time.
+        unix: Option<FixU64>,
     },
     HighGAccel {
-        x: FixI16,
-        y: FixI16,
-        z: FixI16,
+        /// Unix timestamp (μs).
+        ts: FixU64,
+        /// X axis (m/s²).
+        x: f32,
+        /// Y axis (m/s²).
+        y: f32,
+        /// Z axis (m/s²).
+        z: f32,
     },
-    /// 1mg / LSB
     Accel {
-        x: FixI16,
-        y: FixI16,
-        z: FixI16,
+        /// Unix timestamp (μs).
+        ts: FixU64,
+        /// X axis (m/s²).
+        x: f32,
+        /// Y axis (m/s²).
+        y: f32,
+        /// Z axis (m/s²).
+        z: f32,
     },
-    /// 1 mrad/s / LSB
     Gyro {
-        x: FixI16,
-        y: FixI16,
-        z: FixI16,
+        /// Unix timestamp (μs).
+        ts: FixU64,
+        /// X axis (rad/s).
+        x: f32,
+        /// Y axis (rad/s).
+        y: f32,
+        /// Z axis (rad/s).
+        z: f32,
     },
-    /// 0.1uT / LSB
     Mag {
-        x: FixI16,
-        y: FixI16,
-        z: FixI16,
+        /// Unix timestamp (μs).
+        ts: FixU64,
+        /// X axis (μT).
+        x: f32,
+        /// Y axis (μT).
+        y: f32,
+        /// Z axis (μT).
+        z: f32,
     },
-    Pres(f32),
+    Pres {
+        /// Unix timestamp (μs).
+        ts: FixU64,
+        /// Pressure (Pa).
+        pres: f32,
+    },
 }
 
 /// Defines the services: for each one its [`Request`] fields and the
@@ -204,8 +246,8 @@ pub enum Message {
 macro_rules! services {
     ($(
         $(#[$meta:meta])*
-        $name:ident { $($req_field:ident: $req_ty:ty),* $(,)? }
-            -> { $($resp_field:ident: $resp_ty:ty),* $(,)? }
+        $name:ident { $($(#[$req_meta:meta])* $req_field:ident: $req_ty:ty),* $(,)? }
+            -> { $($(#[$resp_meta:meta])* $resp_field:ident: $resp_ty:ty),* $(,)? }
     ),* $(,)?) => {
         /// Service ID (0..=63): which request a [`Request`], [`Response`] or
         /// [`Packet::Error`] is about. Lower id is higher priority.
@@ -225,7 +267,7 @@ macro_rules! services {
             defmt::Format,
         )]
         pub enum Request {
-            $($(#[$meta])* $name { $($req_field: $req_ty),* },)*
+            $($(#[$meta])* $name { $($(#[$req_meta])* $req_field: $req_ty),* },)*
         }
 
         /// The successful answer to a [`Request`] of the same service.
@@ -234,7 +276,7 @@ macro_rules! services {
             defmt::Format,
         )]
         pub enum Response {
-            $($(#[$meta])* $name { $($resp_field: $resp_ty),* },)*
+            $($(#[$meta])* $name { $($(#[$resp_meta])* $resp_field: $resp_ty),* },)*
         }
 
         impl Request {
@@ -261,10 +303,16 @@ services! {
     /// Microseconds since the Unix epoch (UTC). The RTC only covers years
     /// 2000 to 2099: a time outside them is answered with
     /// [`ErrorCode::Rejected`].
-    SetTime { unix_us: FixU64 } -> {},
+    SetTime {
+        /// Unix timestamp since Unix Epoch (UTC) (μs).
+        ts: FixU64
+    } -> {},
     /// Read the global time held by the core's RTC, in microseconds since the
     /// Unix epoch (UTC). [`ErrorCode::Failed`] if the RTC has not been set.
-    GetTime {} -> { unix_us: FixU64 },
+    GetTime {} -> {
+        /// Unix timestamp since Unix Epoch (UTC) (μs).
+        ts: FixU64
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxSize, defmt::Format)]
@@ -382,8 +430,7 @@ impl Packet {
             }
         };
 
-        // Cannot fail: data.len() <= 8.
-        F::new(id, data).unwrap()
+        new_frame(id, data)
     }
 
     pub fn from_frame<F: Frame>(frame: &F) -> Result<Self, FrameError> {
@@ -437,7 +484,8 @@ impl Packet {
             Kind::Error => Packet::Error {
                 service: Service::from_repr(msg_id)
                     .ok_or(FrameError::UnknownMessage { kind, id: msg_id })?,
-                code: decode_exact(data).ok_or(FrameError::Decode { kind, id: msg_id })?,
+                code: decode_exact(data, data.len())
+                    .ok_or(FrameError::Decode { kind, id: msg_id })?,
                 from,
                 to,
             },
@@ -464,6 +512,30 @@ fn service_id(kind: Kind, msg_id: u8, from: Node, to: Node) -> Id {
         | (from.to_id() as u32) << EXT_SRC_SHIFT;
     // Cannot fail: raw < 2^29.
     ExtendedId::new(raw).unwrap().into()
+}
+
+/// A frame carrying `data`, padded to a length an FD frame can carry.
+fn new_frame<F: Frame>(id: Id, data: &[u8]) -> F {
+    let mut padded = [PAD; DATA_LEN];
+    padded[..data.len()].copy_from_slice(data);
+    // Cannot fail for an FD frame: data.len() <= DATA_LEN, and fd_len gives a
+    // valid length. Nor for a classic one while data.len() <= 8, as then
+    // nothing is padded.
+    F::new(id, &padded[..fd_len(data.len())]).unwrap()
+}
+
+/// The shortest length an FD frame can carry that holds `len` bytes.
+const fn fd_len(len: usize) -> usize {
+    match len {
+        0..=8 => len,
+        9..=12 => 12,
+        13..=16 => 16,
+        17..=20 => 20,
+        21..=24 => 24,
+        25..=32 => 32,
+        33..=48 => 48,
+        _ => 64,
+    }
 }
 
 fn node(bits: u32) -> Result<Node, FrameError> {
@@ -496,15 +568,21 @@ fn decode<T: DeserializeOwned>(
     buf[0] = id;
     buf[1..=data.len()].copy_from_slice(data);
 
-    decode_exact(&buf[..=data.len()]).ok_or(FrameError::Decode { kind, id })
+    decode_exact(&buf[..=data.len()], data.len()).ok_or(FrameError::Decode { kind, id })
 }
 
-/// Decode `T` from all of `bytes`: trailing bytes are an error.
-fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
-    match postcard::take_from_bytes(bytes) {
-        Ok((value, [])) => Some(value),
-        _ => None,
-    }
+/// Decode `T` from `bytes`, whose last `data_len` bytes are the frame data.
+///
+/// After the encoding may come only the padding [`new_frame`] adds: exactly
+/// what fills the data up to its FD length, all [`PAD`]. Anything else is an
+/// error, so each packet has exactly one frame.
+fn decode_exact<T: DeserializeOwned>(bytes: &[u8], data_len: usize) -> Option<T> {
+    let (value, rest) = postcard::take_from_bytes(bytes).ok()?;
+    // The encoding is at least one byte, the variant index, and in `decode`
+    // that is the one byte before the data: so `rest` lies within the data.
+    let payload_len = data_len.checked_sub(rest.len())?;
+    let padded = fd_len(payload_len) == data_len && rest.iter().all(|&b| b == PAD);
+    padded.then_some(value)
 }
 
 #[cfg(test)]
@@ -519,7 +597,11 @@ mod tests {
     }
 
     impl Frame for TestFrame {
+        /// Like an FD frame: refuses lengths the DLC cannot express.
         fn new(id: impl Into<Id>, data: &[u8]) -> Option<Self> {
+            if fd_len(data.len()) != data.len() {
+                return None;
+            }
             let mut buf = [0; DATA_LEN];
             buf.get_mut(..data.len())?.copy_from_slice(data);
             Some(Self {
@@ -566,7 +648,7 @@ mod tests {
 
     fn samples() -> [Packet; 6] {
         let set = Request::SetTime {
-            unix_us: u64::MAX.into(),
+            ts: u64::MAX.into(),
         };
         [
             Packet::Request {
@@ -585,15 +667,16 @@ mod tests {
                 Node::Ground,
                 &Request::GetTime {},
                 Ok(Response::GetTime {
-                    unix_us: 1_700_000_000_000_000.into(),
+                    ts: 1_700_000_000_000_000.into(),
                 }),
             ),
             Packet::reply(Node::Core, Node::Ground, &set, Err(ErrorCode::Rejected)),
             Packet::Message {
                 msg: Message::Mag {
-                    x: (-1).into(),
-                    y: 2.into(),
-                    z: i16::MIN.into(),
+                    ts: u64::MAX.into(),
+                    x: -1.0,
+                    y: 2.5,
+                    z: f32::MIN,
                 },
                 from: Node::Ground,
             },
@@ -634,7 +717,7 @@ mod tests {
         let mut bytes = |p: Packet| postcard::to_slice(&p, &mut buf).unwrap().to_vec();
 
         let set = Request::SetTime {
-            unix_us: 0x0102_0304_0506_0708.into(),
+            ts: 0x0102_0304_0506_0708.into(),
         };
         assert_eq!(
             bytes(Packet::Request {
@@ -656,11 +739,34 @@ mod tests {
         assert_eq!(
             bytes(Packet::Message {
                 msg: Message::Heartbeat {
-                    uptime_ms: 0x0A0B0C0D.into()
+                    uptime: 0x0102_0304_0506_0708.into(),
+                    unix: None,
                 },
                 from: Node::Core
             }),
-            [3, 1, 0x0D, 0x0C, 0x0B, 0x0A, 0]
+            [3, 1, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0]
+        );
+        assert_eq!(
+            bytes(Packet::Message {
+                msg: Message::Heartbeat {
+                    uptime: 0x0102_0304_0506_0708.into(),
+                    unix: Some(0x1112_1314_1516_1718.into()),
+                },
+                from: Node::Core
+            }),
+            [
+                3, 1, 8, 7, 6, 5, 4, 3, 2, 1, 1, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0
+            ]
+        );
+        assert_eq!(
+            bytes(Packet::Message {
+                msg: Message::Pres {
+                    ts: 0x0102_0304_0506_0708.into(),
+                    pres: 1.0,
+                },
+                from: Node::Core
+            }),
+            [3, 6, 8, 7, 6, 5, 4, 3, 2, 1, 0x00, 0x00, 0x80, 0x3F, 0]
         );
     }
 
@@ -668,7 +774,8 @@ mod tests {
     fn id_layout() {
         let frame: TestFrame = Packet::Message {
             msg: Message::Heartbeat {
-                uptime_ms: 0.into(),
+                uptime: 0.into(),
+                unix: None,
             },
             from: Node::Ground,
         }
@@ -738,5 +845,78 @@ mod tests {
             Packet::from_frame(&long),
             Err(FrameError::Decode { .. })
         ));
+
+        // Padding only belongs after data that needs it.
+        let padded = TestFrame::new(frame.id(), &[2, PAD]).unwrap();
+        assert!(matches!(
+            Packet::from_frame(&padded),
+            Err(FrameError::Decode { .. })
+        ));
+    }
+
+    /// A heartbeat with a time is 17 bytes: the first packet to need padding.
+    #[test]
+    fn heartbeat_padding() {
+        let packet = Packet::Message {
+            msg: Message::Heartbeat {
+                uptime: 1.into(),
+                unix: Some(1_700_000_000_000_000.into()),
+            },
+            from: Node::Core,
+        };
+        let frame: TestFrame = packet.to_frame();
+        assert_eq!(frame.data().len(), 20);
+        assert_eq!(frame.data()[17..], [PAD; 3]);
+        assert_eq!(Packet::from_frame(&frame), Ok(packet));
+    }
+
+    #[test]
+    fn fd_lengths() {
+        let valid = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
+        for len in 0..=DATA_LEN {
+            let padded = fd_len(len);
+            assert!(valid.contains(&padded), "{len} -> {padded}");
+            assert!(padded >= len, "{len} -> {padded}");
+            // The shortest: no valid length fits in between.
+            assert!(!valid.iter().any(|&v| len <= v && v < padded), "{len}");
+        }
+    }
+
+    /// Pads plain 9 to 13 byte values through the same helpers as packets,
+    /// to cover every padded length around 12.
+    #[test]
+    fn padding_round_trip() {
+        let id = StandardId::new(0x400).unwrap();
+        let value: [u8; 13] = core::array::from_fn(|i| i as u8);
+
+        for len in 9..=13 {
+            let frame: TestFrame = new_frame(id.into(), &value[..len]);
+            let expected = if len <= 12 { 12 } else { 16 };
+            assert_eq!(frame.data().len(), expected);
+            assert!(frame.data()[len..].iter().all(|&b| b == PAD));
+        }
+
+        let frame: TestFrame = new_frame(id.into(), &value[..10]);
+        let data = frame.data();
+        assert_eq!(
+            decode_exact::<[u8; 10]>(data, data.len()),
+            Some(core::array::from_fn(|i| i as u8))
+        );
+
+        // Only PAD may pad.
+        let mut bad = [0; 12];
+        bad.copy_from_slice(data);
+        bad[11] = 0;
+        assert_eq!(decode_exact::<[u8; 10]>(&bad, bad.len()), None);
+
+        // No more padding than the next FD length needs.
+        let mut long = [PAD; 16];
+        long[..10].copy_from_slice(&value[..10]);
+        assert_eq!(decode_exact::<[u8; 10]>(&long, long.len()), None);
+
+        // A value that fits in 8 bytes is never padded.
+        let mut short = [PAD; 12];
+        short[..8].copy_from_slice(&value[..8]);
+        assert_eq!(decode_exact::<[u8; 8]>(&short, short.len()), None);
     }
 }

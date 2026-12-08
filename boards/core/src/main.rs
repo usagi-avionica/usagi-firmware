@@ -19,34 +19,44 @@ use embassy_sync::{
 use embassy_time::{Instant, Timer};
 use embedded_io_async::{Read, Write};
 use panic_probe as _;
-use protocol::packet::{COBS_MAX_SIZE, ErrorCode, Message, Node, Packet, Request, Response};
+use protocol::{
+    fixint::FixU64,
+    packet::{COBS_MAX_SIZE, ErrorCode, Message, Node, Packet, Request, Response},
+};
 
 /// This board.
 const NODE: Node = Node::Core;
 
+/// Largest gap between a node's time and the core's before the core warns.
+/// It measures the node's sync error plus the time its heartbeat took to
+/// arrive.
+const MAX_TIME_OFFSET_US: u64 = 1_000;
+
 // Messages published on the bus, by any node.
 static MSG: PubSubChannel<CriticalSectionRawMutex, (Message, Node), 64, 4, 1> =
     PubSubChannel::new();
-// Requests addressed to this board, with the node that made them.
-static REQ: Channel<CriticalSectionRawMutex, (Request, Node), 8> = Channel::new();
+// Requests addressed to this board, with the node that made them and when
+// they were received.
+static REQ: Channel<CriticalSectionRawMutex, (Request, Node, Instant), 8> = Channel::new();
 
 #[main]
 async fn main(spawner: Spawner) {
     let bsp = Bsp::init(spawner).await;
 
-    spawner.spawn(can_rx_router(bsp.can, bsp.usb).unwrap());
+    spawner.spawn(can_rx_router(bsp.can, bsp.usb, bsp.clock).unwrap());
     spawner.spawn(usb_rx_router(bsp.can, bsp.usb).unwrap());
     spawner.spawn(request_exec(bsp.can, bsp.rtc, bsp.clock).unwrap());
-    spawner.spawn(heartbeat_tx(bsp.can).unwrap());
+    spawner.spawn(heartbeat_tx(bsp.can, bsp.clock).unwrap());
 }
 
 /// Dispatch every packet on the bus, including the ones this board sends
 /// (the CAN driver echoes them back).
 ///
 /// The core is the ground station's gateway: messages and anything addressed
-/// to [`Node::Ground`] go out over USB.
+/// to [`Node::Ground`] go out over USB. It also checks the time in every other
+/// node's heartbeat.
 #[task]
-async fn can_rx_router(can: Can, mut usb: Usb) {
+async fn can_rx_router(can: Can, mut usb: Usb, clock: Clock) {
     let mut buf = [0u8; COBS_MAX_SIZE];
     let msg_tx = MSG.immediate_publisher();
     let req_tx = REQ.sender();
@@ -67,6 +77,11 @@ async fn can_rx_router(can: Can, mut usb: Usb) {
 
         if let Packet::Message { msg, from } = packet {
             msg_tx.publish_immediate((msg, from));
+            if let Message::Heartbeat { unix, .. } = msg
+                && from != NODE
+            {
+                check_time(&clock, from, unix, timestamp);
+            }
         }
 
         match packet.destination() {
@@ -78,7 +93,7 @@ async fn can_rx_router(can: Can, mut usb: Usb) {
             }
             Some(NODE) => match packet {
                 Packet::Request { req, from, .. } => {
-                    if req_tx.try_send((req, from)).is_err() {
+                    if req_tx.try_send((req, from, timestamp)).is_err() {
                         // The requester is still owed an answer.
                         warn!("can rx router: request queue full, refusing {}", req);
                         let reply = Packet::reply(NODE, from, &req, Err(ErrorCode::Failed));
@@ -173,10 +188,11 @@ async fn request_exec(can: Can, rtc: Rtc, clock: Clock) {
     let req_rx = REQ.receiver();
 
     loop {
-        let (req, from) = req_rx.receive().await;
+        let (req, from, received) = req_rx.receive().await;
 
         let result = match req {
-            Request::SetTime { unix_us } => match rtc.set_unix_us(*unix_us) {
+            // The time was `ts` when the request arrived, not now.
+            Request::SetTime { ts } => match rtc.set_unix_us_at(*ts, received) {
                 Ok(()) => Ok(Response::SetTime {}),
                 Err(RtcError::InvalidDateTime(_)) => Err(ErrorCode::Rejected),
                 Err(e) => {
@@ -185,9 +201,7 @@ async fn request_exec(can: Can, rtc: Rtc, clock: Clock) {
                 }
             },
             Request::GetTime {} => match clock.unix_us() {
-                Some(unix_us) => Ok(Response::GetTime {
-                    unix_us: unix_us.into(),
-                }),
+                Some(unix_us) => Ok(Response::GetTime { ts: unix_us.into() }),
                 None => Err(ErrorCode::Failed),
             },
         };
@@ -198,18 +212,44 @@ async fn request_exec(can: Can, rtc: Rtc, clock: Clock) {
     }
 }
 
-/// Regularly send a heartbeat on the CAN bus.
+/// Regularly send a heartbeat on the CAN bus, with the system's time for
+/// every other node to take (see `protocol::time`).
 #[task]
-async fn heartbeat_tx(can: Can) {
+async fn heartbeat_tx(can: Can, clock: Clock) {
     loop {
+        let now = Instant::now();
         let packet = Packet::Message {
             msg: Message::Heartbeat {
-                uptime_ms: (Instant::now().as_millis() as u32).into(),
+                uptime: now.as_micros().into(),
+                unix: clock.unix_us_at(now).map(Into::into),
             },
             from: NODE,
         };
         can.write(packet.to_frame()).await;
         debug!("can: sent {}", packet);
         Timer::after_secs(1).await;
+    }
+}
+
+/// Check the time in `from`'s heartbeat against the core's when it arrived.
+///
+/// The node stamped it before sending, so the gap is its clock error plus the
+/// heartbeat's time in transit: positive normally, negative only if the node
+/// is ahead.
+fn check_time(clock: &Clock, from: Node, unix: Option<FixU64>, received: Instant) {
+    // Without a time of its own the core has nothing to check against.
+    let Some(core_us) = clock.unix_us_at(received) else {
+        return;
+    };
+    let Some(node_us) = unix else {
+        warn!("time: {} has no time yet", from);
+        return;
+    };
+
+    let behind_us = core_us as i64 - *node_us as i64;
+    if behind_us.unsigned_abs() > MAX_TIME_OFFSET_US {
+        warn!("time: {} is {} us behind the core", from, behind_us);
+    } else {
+        debug!("time: {} is {} us behind the core", from, behind_us);
     }
 }

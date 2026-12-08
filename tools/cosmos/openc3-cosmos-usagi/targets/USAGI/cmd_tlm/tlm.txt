@@ -11,9 +11,10 @@
 #
 # MSG_ID is the position of the variant in the `Message` enum or the
 # `services!` list, so these definitions must follow any reordering or
-# insertion there. Fixed-size integers (FixU32, FixI16, ...) and f32 are little
+# insertion there. Fixed-size integers (FixU64, FixU32, ...) and f32 are little
 # endian, u8 is one byte, and fieldless enums (ErrorCode, Node, Service) are a
-# one-byte variant index.
+# one-byte variant index. An Option is a one-byte tag, 0 = None or 1 = Some,
+# then the value only for Some: each case is its own packet, keyed on the tag.
 
 TELEMETRY USAGI SET_TIME_RESPONSE LITTLE_ENDIAN "SET_TIME succeeded"
   APPEND_ID_ITEM KIND   8 UINT 1 "Packet::Response"
@@ -54,21 +55,39 @@ TELEMETRY USAGI FAULT LITTLE_ENDIAN "Fault report"
     STATE CORE   0
     STATE GROUND 1
 
-TELEMETRY USAGI HEARTBEAT LITTLE_ENDIAN "Periodic node heartbeat"
+TELEMETRY USAGI HEARTBEAT LITTLE_ENDIAN "Periodic node heartbeat, from a node that has the time"
   APPEND_ID_ITEM KIND   8 UINT 3 "Packet::Message"
   APPEND_ID_ITEM MSG_ID 8 UINT 1 "Message::Heartbeat"
-  APPEND_ITEM UPTIME_MS 32 UINT "Time since boot"
-    UNITS milliseconds ms
+  APPEND_ITEM UPTIME 64 UINT "Time since boot"
+    UNITS microseconds us
+  APPEND_ID_ITEM HAS_TIME 8 UINT 1 "unix: Some"
+  APPEND_ITEM UNIX_US 64 UINT "Node's time since the Unix epoch (UTC) at UPTIME"
+    UNITS microseconds us
   APPEND_ITEM FROM 8 UINT "Source node"
     STATE CORE   0
     STATE GROUND 1
 
-TELEMETRY USAGI HIGH_G_ACCEL LITTLE_ENDIAN "High-g accelerometer (raw, scale not yet defined)"
+TELEMETRY USAGI HEARTBEAT_NO_TIME LITTLE_ENDIAN "Periodic node heartbeat, from a node without the time yet"
+  APPEND_ID_ITEM KIND   8 UINT 3 "Packet::Message"
+  APPEND_ID_ITEM MSG_ID 8 UINT 1 "Message::Heartbeat"
+  APPEND_ITEM UPTIME 64 UINT "Time since boot"
+    UNITS microseconds us
+  APPEND_ID_ITEM HAS_TIME 8 UINT 0 "unix: None"
+  APPEND_ITEM FROM 8 UINT "Source node"
+    STATE CORE   0
+    STATE GROUND 1
+
+TELEMETRY USAGI HIGH_G_ACCEL LITTLE_ENDIAN "High-g accelerometer"
   APPEND_ID_ITEM KIND   8 UINT 3 "Packet::Message"
   APPEND_ID_ITEM MSG_ID 8 UINT 2 "Message::HighGAccel"
-  APPEND_ITEM X 16 INT "X axis"
-  APPEND_ITEM Y 16 INT "Y axis"
-  APPEND_ITEM Z 16 INT "Z axis"
+  APPEND_ITEM TIMESTAMP 64 UINT "Sample time"
+    UNITS microseconds us
+  APPEND_ITEM X 32 FLOAT "X axis"
+    UNITS meters/second^2 m/s^2
+  APPEND_ITEM Y 32 FLOAT "Y axis"
+    UNITS meters/second^2 m/s^2
+  APPEND_ITEM Z 32 FLOAT "Z axis"
+    UNITS meters/second^2 m/s^2
   APPEND_ITEM FROM 8 UINT "Source node"
     STATE CORE   0
     STATE GROUND 1
@@ -76,12 +95,14 @@ TELEMETRY USAGI HIGH_G_ACCEL LITTLE_ENDIAN "High-g accelerometer (raw, scale not
 TELEMETRY USAGI ACCEL LITTLE_ENDIAN "Accelerometer"
   APPEND_ID_ITEM KIND   8 UINT 3 "Packet::Message"
   APPEND_ID_ITEM MSG_ID 8 UINT 3 "Message::Accel"
-  APPEND_ITEM X 16 INT "X axis"
-    UNITS milli-g mg
-  APPEND_ITEM Y 16 INT "Y axis"
-    UNITS milli-g mg
-  APPEND_ITEM Z 16 INT "Z axis"
-    UNITS milli-g mg
+  APPEND_ITEM TIMESTAMP 64 UINT "Sample time"
+    UNITS microseconds us
+  APPEND_ITEM X 32 FLOAT "X axis"
+    UNITS meters/second^2 m/s^2
+  APPEND_ITEM Y 32 FLOAT "Y axis"
+    UNITS meters/second^2 m/s^2
+  APPEND_ITEM Z 32 FLOAT "Z axis"
+    UNITS meters/second^2 m/s^2
   APPEND_ITEM FROM 8 UINT "Source node"
     STATE CORE   0
     STATE GROUND 1
@@ -89,12 +110,14 @@ TELEMETRY USAGI ACCEL LITTLE_ENDIAN "Accelerometer"
 TELEMETRY USAGI GYRO LITTLE_ENDIAN "Gyroscope"
   APPEND_ID_ITEM KIND   8 UINT 3 "Packet::Message"
   APPEND_ID_ITEM MSG_ID 8 UINT 4 "Message::Gyro"
-  APPEND_ITEM X 16 INT "X axis"
-    UNITS milliradians/second mrad/s
-  APPEND_ITEM Y 16 INT "Y axis"
-    UNITS milliradians/second mrad/s
-  APPEND_ITEM Z 16 INT "Z axis"
-    UNITS milliradians/second mrad/s
+  APPEND_ITEM TIMESTAMP 64 UINT "Sample time"
+    UNITS microseconds us
+  APPEND_ITEM X 32 FLOAT "X axis"
+    UNITS radians/second rad/s
+  APPEND_ITEM Y 32 FLOAT "Y axis"
+    UNITS radians/second rad/s
+  APPEND_ITEM Z 32 FLOAT "Z axis"
+    UNITS radians/second rad/s
   APPEND_ITEM FROM 8 UINT "Source node"
     STATE CORE   0
     STATE GROUND 1
@@ -102,23 +125,25 @@ TELEMETRY USAGI GYRO LITTLE_ENDIAN "Gyroscope"
 TELEMETRY USAGI MAG LITTLE_ENDIAN "Magnetometer"
   APPEND_ID_ITEM KIND   8 UINT 3 "Packet::Message"
   APPEND_ID_ITEM MSG_ID 8 UINT 5 "Message::Mag"
-  APPEND_ITEM X 16 INT "X axis (0.1 uT/LSB)"
-    POLY_READ_CONVERSION 0.0 0.1
+  APPEND_ITEM TIMESTAMP 64 UINT "Sample time"
+    UNITS microseconds us
+  APPEND_ITEM X 32 FLOAT "X axis"
     UNITS microtesla uT
-  APPEND_ITEM Y 16 INT "Y axis (0.1 uT/LSB)"
-    POLY_READ_CONVERSION 0.0 0.1
+  APPEND_ITEM Y 32 FLOAT "Y axis"
     UNITS microtesla uT
-  APPEND_ITEM Z 16 INT "Z axis (0.1 uT/LSB)"
-    POLY_READ_CONVERSION 0.0 0.1
+  APPEND_ITEM Z 32 FLOAT "Z axis"
     UNITS microtesla uT
   APPEND_ITEM FROM 8 UINT "Source node"
     STATE CORE   0
     STATE GROUND 1
 
-TELEMETRY USAGI PRES LITTLE_ENDIAN "Barometric pressure (units not yet defined)"
+TELEMETRY USAGI PRES LITTLE_ENDIAN "Barometric pressure"
   APPEND_ID_ITEM KIND   8 UINT 3 "Packet::Message"
   APPEND_ID_ITEM MSG_ID 8 UINT 6 "Message::Pres"
+  APPEND_ITEM TIMESTAMP 64 UINT "Sample time"
+    UNITS microseconds us
   APPEND_ITEM PRESSURE 32 FLOAT "Pressure"
+    UNITS pascals Pa
   APPEND_ITEM FROM 8 UINT "Source node"
     STATE CORE   0
     STATE GROUND 1
